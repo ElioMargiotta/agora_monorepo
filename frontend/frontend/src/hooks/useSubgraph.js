@@ -170,6 +170,36 @@ const GET_PROPOSAL_BY_ID = gql`
       p_eligibilityType
       p_eligibilityToken
       p_eligibilityThreshold
+      p_includeAbstain
+      p_predictionMarketEnabled
+      p_predictionToken
+      blockNumber
+      blockTimestamp
+      transactionHash
+    }
+  }
+`;
+
+const GET_PROPOSAL_BY_ADDRESS = gql`
+  query GetProposalByAddress($proposal: Bytes!) {
+    proposalCreateds(where: { proposal: $proposal }) {
+      id
+      proposalId
+      proposal
+      spaceId
+      p_spaceId
+      p_title
+      p_bodyURI
+      p_pType
+      p_choices
+      p_start
+      p_end
+      p_eligibilityType
+      p_eligibilityToken
+      p_eligibilityThreshold
+      p_includeAbstain
+      p_predictionMarketEnabled
+      p_predictionToken
       blockNumber
       blockTimestamp
       transactionHash
@@ -521,6 +551,18 @@ export function useProposalById(proposalId, enabled = true) {
       return await request(SUBGRAPH_URL, GET_PROPOSAL_BY_ID, { proposalId });
     },
     enabled: enabled && !!proposalId,
+  });
+}
+
+// Hook for single proposal by address
+export function useProposalByAddress(proposalAddress, enabled = true) {
+  return useQuery({
+    queryKey: ['proposalByAddress', proposalAddress],
+    queryFn: async () => {
+      if (!proposalAddress) return null;
+      return await request(SUBGRAPH_URL, GET_PROPOSAL_BY_ADDRESS, { proposal: proposalAddress });
+    },
+    enabled: enabled && !!proposalAddress,
   });
 }
 

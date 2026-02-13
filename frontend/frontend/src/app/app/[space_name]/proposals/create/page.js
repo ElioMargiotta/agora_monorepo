@@ -37,6 +37,8 @@ export default function CreateProposalPage({ params }) {
   const [eligibilityThreshold, setEligibilityThreshold] = useState('1');
   const [passingThreshold, setPassingThreshold] = useState('50');
   const [includeAbstain, setIncludeAbstain] = useState(true);
+  const [predictionMarketEnabled, setPredictionMarketEnabled] = useState(false);
+  const [predictionToken, setPredictionToken] = useState(process.env.NEXT_PUBLIC_MOCK_USDC_ADDRESS || '0x0000000000000000000000000000000000000000');
   const [isSaving, setIsSaving] = useState(false);
   const [isPublishing, setIsPublishing] = useState(false);
   const [lastSaved, setLastSaved] = useState(null);
@@ -69,6 +71,8 @@ export default function CreateProposalPage({ params }) {
         setEligibilityThreshold(draft.eligibilityThreshold || '1');
         setPassingThreshold(draft.passingThreshold || '50');
         setIncludeAbstain(draft.includeAbstain !== undefined ? draft.includeAbstain : true);
+        setPredictionMarketEnabled(draft.predictionMarketEnabled || false);
+        setPredictionToken(draft.predictionToken || process.env.NEXT_PUBLIC_MOCK_USDC_ADDRESS || '0x0000000000000000000000000000000000000000');
       }
     } catch (error) {
       console.error('Error loading draft:', error);
@@ -133,6 +137,8 @@ export default function CreateProposalPage({ params }) {
           eligibilityThreshold,
           passingThreshold,
           includeAbstain,
+          predictionMarketEnabled,
+          predictionToken,
           createdBy: address
         })
       });
@@ -176,7 +182,7 @@ export default function CreateProposalPage({ params }) {
 
     return () => clearInterval(autoSaveInterval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftId, address, spaceId, title, description, choices, startDate, endDate, proposalType, eligibilityType, eligibilityToken, eligibilityThreshold, passingThreshold, includeAbstain]);
+  }, [draftId, address, spaceId, title, description, choices, startDate, endDate, proposalType, eligibilityType, eligibilityToken, eligibilityThreshold, passingThreshold, includeAbstain, predictionMarketEnabled, predictionToken]);
 
   // Publish proposal to blockchain
   const publishProposal = async () => {
@@ -268,7 +274,9 @@ export default function CreateProposalPage({ params }) {
           eligibilityToken,
           eligibilityThreshold,
           passingThreshold,
-          includeAbstain
+          includeAbstain,
+          predictionMarketEnabled,
+          predictionToken
         }
       );
 
@@ -865,6 +873,40 @@ export default function CreateProposalPage({ params }) {
             <p className="text-xs text-muted-foreground">
               Percentage of votes the winning choice must receive to pass
             </p>
+          </div>
+
+          {/* Prediction Market */}
+          <div className="space-y-4 p-4 border rounded-lg bg-muted/20">
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5">
+                <Label htmlFor="predictionMarket" className="text-base font-semibold">Enable Prediction Market</Label>
+                <p className="text-sm text-muted-foreground">
+                  Allow users to stake tokens on encrypted predictions (winners split the pool)
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                id="predictionMarket"
+                checked={predictionMarketEnabled}
+                onChange={(e) => setPredictionMarketEnabled(e.target.checked)}
+                className="h-5 w-5 rounded border-gray-300"
+              />
+            </div>
+            
+            {predictionMarketEnabled && (
+              <div className="space-y-2 pt-2 border-t">
+                <Label htmlFor="predictionToken">Prediction Token Address</Label>
+                <Input
+                  id="predictionToken"
+                  placeholder="0x... (e.g., USDC address)"
+                  value={predictionToken}
+                  onChange={(e) => setPredictionToken(e.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Token used for staking predictions (e.g., MockUSDC: {process.env.NEXT_PUBLIC_MOCK_USDC_ADDRESS || 'not configured'})
+                </p>
+              </div>
+            )}
           </div>
 
           {/* Actions */}

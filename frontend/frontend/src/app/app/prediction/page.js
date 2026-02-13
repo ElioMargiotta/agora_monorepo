@@ -1,21 +1,17 @@
 "use client";
 
 import { useState, useEffect } from 'react';
-import { useAccount, useWriteContract, useWaitForTransactionReceipt, useReadContract } from 'wagmi';
+import { useRouter } from 'next/navigation';
+import { useAccount } from 'wagmi';
 import { useQuery } from '@tanstack/react-query';
 import { gql, request } from 'graphql-request';
-import { ethers } from 'ethers';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Input } from '@/components/ui/input';
-import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Loader2, TrendingUp, DollarSign, Users, Trophy, X } from 'lucide-react';
+import { Loader2, TrendingUp, DollarSign, Users } from 'lucide-react';
 import { ConnectWallet } from '@/components/wallet/ConnectWallet';
 import { SepoliaNetworkGuard } from '@/components/ui/SepoliaNetworkGuard';
-import { initializeFheInstance, createEncryptedInput } from '@/lib/fhevm';
-import PrivateProposalABI from '@/abis/PrivateProposal.json';
-import MockUSDCABI from '@/abis/MockUSDC.json';
+import Link from 'next/link';
 
 const SUBGRAPH_URL = process.env.NEXT_PUBLIC_SUBGRAPH_URL;
 const MOCK_USDC_ADDRESS = process.env.NEXT_PUBLIC_MOCK_USDC_ADDRESS;
@@ -24,41 +20,42 @@ const MOCK_USDC_ADDRESS = process.env.NEXT_PUBLIC_MOCK_USDC_ADDRESS;
 const GET_PREDICTION_MARKETS = gql`
   query GetPredictionMarkets {
     proposalCreateds(
-      where: { p_predictionMarketEnabled: true }
-      orderBy: p_creationTimestamp
+      where: { 
+        p_predictionMarketEnabled: true
+      }
+      orderBy: blockTimestamp
       orderDirection: desc
+      first: 100
     ) {
       id
-      proposalAddress
+      proposal
       p_spaceId
       p_title
-      p_description
-      p_proposalType
-      p_status
+      p_bodyURI
+      p_choices
+      p_includeAbstain
       p_predictionMarketEnabled
       p_predictionToken
-      p_creationTimestamp
-      p_votingDeadline
+      p_start
+      p_end
+      blockTimestamp
     }
     predictionMades {
       id
-      proposalAddress
-      predictor
-      encryptedChoice
-      stakeAmount
+      user
+      amount
       blockTimestamp
     }
     predictionCancelleds {
       id
-      proposalAddress
-      predictor
+      user
       refundAmount
+      fee
       blockTimestamp
     }
     winningsClaimeds {
       id
-      proposalAddress
-      winner
+      user
       amount
       blockTimestamp
     }
@@ -66,14 +63,11 @@ const GET_PREDICTION_MARKETS = gql`
 `;
 
 export default function PredictionMarketPage() {
+  const router = useRouter();
   const { address, isConnected } = useAccount();
-  const [selectedProposal, setSelectedProposal] = useState(null);
-  const [predictionChoice, setPredictionChoice] = useState('');
-  const [stakeAmount, setStakeAmount] = useState('');
-  const [fheInstance, setFheInstance] = useState(null);
 
   // Fetch prediction markets from subgraph
-  const { data: marketsData, isLoading: marketsLoading, refetch } = useQuery({
+  const { data: marketsData, isLoading: marketsLoading, error: marketsError } = useQuery({
     queryKey: ['predictionMarkets'],
     queryFn: async () => {
       const data = await request(SUBGRAPH_URL, GET_PREDICTION_MARKETS);
@@ -82,190 +76,91 @@ export default function PredictionMarketPage() {
     refetchInterval: 10000, // Refetch every 10 seconds
   });
 
-  // Contract write hooks
-  const { writeContract, data: txHash, isPending: isTxPending } = useWriteContract();
-  const { isLoading: isConfirming, isSuccess: txSuccess } = useWaitForTransactionReceipt({
-    hash: txHash,
-  });
-
-  // Initialize FHE when component mounts
+  // Log any errors
   useEffect(() => {
-    const initFhe = async () => {
-      try {
-        const instance = await initializeFheInstance();
-        setFheInstance(instance);
-      } catch (error) {
-        console.error('Failed to initialize FHE:', error);
-      }
+    if (marketsError) {
+      console.error('Markets query error:', marketsError);
+    }
+  }, [marketsError]);
+
+  // Format proposals for table display
+  const formattedProposals = marketsData?.proposalCreateds?.map(proposal => ({
+    ...proposal,
+    proposalId: proposal.proposal,
+    spaceId: proposal.p_spaceId
+  })) || [];
+
+  // Custom ProposalRow component for prediction markets
+  const PredictionProposalRow = ({ proposal }) => {
+    
+    const formatDate = (timestamp) => {
+      return new Date(Number(timestamp) * 1000).toLocaleDateString();
     };
-    initFhe();
-  }, []);
 
-  // Refetch after successful transaction
-  useEffect(() => {
-    if (txSuccess) {
-      refetch();
-      setPredictionChoice('');
-      setStakeAmount('');
-    }
-  }, [txSuccess, refetch]);
-
-  // Get prediction market info for selected proposal
-  const { data: marketInfo } = useReadContract({
-    address: selectedProposal?.proposalAddress,
-    abi: PrivateProposalABI.abi,
-    functionName: 'getPredictionMarketInfo',
-    query: {
-      enabled: !!selectedProposal?.proposalAddress,
-      refetchInterval: 5000,
-    },
-  });
-
-  // Get user's prediction info for selected proposal
-  const { data: userPredictionInfo } = useReadContract({
-    address: selectedProposal?.proposalAddress,
-    abi: PrivateProposalABI.abi,
-    functionName: 'getUserPredictionInfo',
-    args: [address],
-    query: {
-      enabled: !!selectedProposal?.proposalAddress && !!address,
-      refetchInterval: 5000,
-    },
-  });
-
-  // Get user's USDC balance
-  const { data: usdcBalance } = useReadContract({
-    address: MOCK_USDC_ADDRESS,
-    abi: MockUSDCABI.abi,
-    functionName: 'balanceOf',
-    args: [address],
-    query: {
-      enabled: !!address,
-      refetchInterval: 5000,
-    },
-  });
-
-  // Get USDC allowance for selected proposal
-  const { data: usdcAllowance } = useReadContract({
-    address: MOCK_USDC_ADDRESS,
-    abi: MockUSDCABI.abi,
-    functionName: 'allowance',
-    args: [address, selectedProposal?.proposalAddress],
-    query: {
-      enabled: !!address && !!selectedProposal?.proposalAddress,
-      refetchInterval: 5000,
-    },
-  });
-
-  const handleApprove = async () => {
-    if (!stakeAmount || !selectedProposal) return;
-    
-    try {
-      const amount = ethers.parseUnits(stakeAmount, 6); // USDC has 6 decimals
-      
-      writeContract({
-        address: MOCK_USDC_ADDRESS,
-        abi: MockUSDCABI.abi,
-        functionName: 'approve',
-        args: [selectedProposal.proposalAddress, amount],
-      });
-    } catch (error) {
-      console.error('Approve error:', error);
-    }
-  };
-
-  const handleMakePrediction = async () => {
-    if (!predictionChoice || !stakeAmount || !selectedProposal || !fheInstance) return;
-    
-    try {
-      const choice = parseInt(predictionChoice);
-      if (choice < 0 || choice > 255) {
-        alert('Choice must be between 0 and 255');
-        return;
+    const getProposalStatus = (proposal) => {
+      const now = Math.floor(Date.now() / 1000);
+      if (proposal.p_start <= now && proposal.p_end > now) {
+        return 'active';
       }
+      return 'closed';
+    };
 
-      const amount = ethers.parseUnits(stakeAmount, 6);
-
-      // Create encrypted input for the choice
-      const encryptedInput = await createEncryptedInput(
-        selectedProposal.proposalAddress,
-        address,
-        fheInstance
+    const getStatusBadge = (status) => {
+      if (status === 'active') {
+        return (
+          <Badge className="bg-green-100 text-green-800 hover:bg-green-100">
+            Active
+          </Badge>
+        );
+      }
+      return (
+        <Badge variant="secondary">
+          Closed
+        </Badge>
       );
-      encryptedInput.add8(choice);
-      const { handles, inputProof } = encryptedInput.encrypt();
+    };
 
-      writeContract({
-        address: selectedProposal.proposalAddress,
-        abi: PrivateProposalABI.abi,
-        functionName: 'makePrediction',
-        args: [handles[0], inputProof, amount],
-      });
-    } catch (error) {
-      console.error('Make prediction error:', error);
-    }
-  };
+    const status = getProposalStatus(proposal);
 
-  const handleCancelPrediction = async () => {
-    if (!selectedProposal) return;
-    
-    try {
-      writeContract({
-        address: selectedProposal.proposalAddress,
-        abi: PrivateProposalABI.abi,
-        functionName: 'cancelPrediction',
-      });
-    } catch (error) {
-      console.error('Cancel prediction error:', error);
-    }
-  };
-
-  const handleClaimWinnings = async () => {
-    if (!selectedProposal) return;
-    
-    try {
-      writeContract({
-        address: selectedProposal.proposalAddress,
-        abi: PrivateProposalABI.abi,
-        functionName: 'claimWinnings',
-      });
-    } catch (error) {
-      console.error('Claim winnings error:', error);
-    }
-  };
-
-  // Group predictions by proposal
-  const proposalPredictions = {};
-  marketsData?.predictionMades?.forEach(pred => {
-    if (!proposalPredictions[pred.proposalAddress]) {
-      proposalPredictions[pred.proposalAddress] = [];
-    }
-    proposalPredictions[pred.proposalAddress].push(pred);
-  });
-
-  // Calculate total stakes per proposal
-  const proposalTotalStakes = {};
-  Object.entries(proposalPredictions).forEach(([address, predictions]) => {
-    const total = predictions.reduce((sum, pred) => sum + BigInt(pred.stakeAmount), 0n);
-    proposalTotalStakes[address] = total;
-  });
-
-  const formatAmount = (amount, decimals = 6) => {
-    return ethers.formatUnits(amount || 0, decimals);
-  };
-
-  const formatTimestamp = (timestamp) => {
-    return new Date(parseInt(timestamp) * 1000).toLocaleString();
-  };
-
-  const isDeadlinePassed = (deadline) => {
-    return Date.now() / 1000 > parseInt(deadline);
-  };
-
-  const needsApproval = () => {
-    if (!stakeAmount || !usdcAllowance) return true;
-    const amount = ethers.parseUnits(stakeAmount, 6);
-    return BigInt(usdcAllowance) < BigInt(amount);
+    return (
+      <tr 
+        className="hover:bg-[#4D89B0]/10 cursor-pointer transition-colors"
+        onClick={() => router.push(`/app/prediction/${proposal.proposal}`)}
+      >
+        <td className="px-4 lg:px-6 py-4 whitespace-nowrap">
+          <div>
+            <div className="text-sm font-medium text-black line-clamp-2 max-w-xs">
+              {proposal.p_title}
+            </div>
+            <div className="text-sm text-[#4D89B0]/70">
+              {proposal.p_choices?.join(' • ')}
+            </div>
+          </div>
+        </td>
+        <td className="px-6 py-4 whitespace-nowrap">
+          {getStatusBadge(status)}
+        </td>
+        <td className="px-6 py-4 whitespace-nowrap text-sm text-black">
+          <div className="flex items-center gap-1">
+            <Users className="h-4 w-4 text-[#4D89B0]/60" />
+            {proposal.p_choices?.length || 0} choices
+          </div>
+        </td>
+        <td className="px-6 py-4 whitespace-nowrap text-sm text-black">
+          <div className="flex items-center gap-1">
+            <DollarSign className="h-4 w-4 text-[#4D89B0]/60" />
+            {proposal.p_predictionToken?.slice(0, 6)}...{proposal.p_predictionToken?.slice(-4)}
+          </div>
+        </td>
+        <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+          <Link href={`/app/prediction/${proposal.proposal}`}>
+            <Button variant="ghost" size="sm" className="text-black hover:text-white border border-[#4D89B0] hover:bg-[#4D89B0]">
+              <TrendingUp className="h-4 w-4" />
+            </Button>
+          </Link>
+        </td>
+      </tr>
+    );
   };
 
   return (
@@ -286,248 +181,60 @@ export default function PredictionMarketPage() {
               <ConnectWallet />
             </CardContent>
           </Card>
-        ) : marketsLoading ? (
-          <div className="flex items-center justify-center py-12">
-            <Loader2 className="w-8 h-8 animate-spin" />
-          </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left Column - Proposal List */}
-            <div className="lg:col-span-2 space-y-4">
-              {marketsData?.proposalCreateds?.length === 0 ? (
-                <Card>
-                  <CardContent className="py-12 text-center">
+          <>
+            {/* Custom Table */}
+            <Card className="bg-white/80 border-[#E8DCC4]/30">
+              <CardHeader>
+                <CardTitle className="text-black">Active Prediction Markets</CardTitle>
+                <CardDescription>Click on any proposal to place a prediction</CardDescription>
+              </CardHeader>
+              <CardContent>
+                {marketsLoading ? (
+                  <div className="flex items-center justify-center py-12">
+                    <Loader2 className="w-8 h-8 animate-spin" />
+                    <p className="ml-4">Loading prediction markets...</p>
+                  </div>
+                ) : formattedProposals.length === 0 ? (
+                  <div className="text-center py-12">
                     <TrendingUp className="w-12 h-12 text-muted-foreground mx-auto mb-4" />
                     <p className="text-muted-foreground">No prediction markets available yet</p>
-                  </CardContent>
-                </Card>
-              ) : (
-                marketsData?.proposalCreateds?.map((proposal) => {
-                  const predictions = proposalPredictions[proposal.proposalAddress] || [];
-                  const totalStake = proposalTotalStakes[proposal.proposalAddress] || 0n;
-                  const isSelected = selectedProposal?.proposalAddress === proposal.proposalAddress;
-                  const isPast = isDeadlinePassed(proposal.p_votingDeadline);
-
-                  return (
-                    <Card
-                      key={proposal.id}
-                      className={`cursor-pointer transition-all ${
-                        isSelected ? 'ring-2 ring-[#4D89B0]' : ''
-                      }`}
-                      onClick={() => setSelectedProposal(proposal)}
-                    >
-                      <CardHeader>
-                        <div className="flex items-start justify-between">
-                          <div className="flex-1">
-                            <CardTitle className="text-xl mb-2">{proposal.p_title}</CardTitle>
-                            <CardDescription className="line-clamp-2">
-                              {proposal.p_description}
-                            </CardDescription>
-                          </div>
-                          {isPast && (
-                            <Badge variant="secondary" className="ml-2">
-                              Ended
-                            </Badge>
-                          )}
-                        </div>
-                      </CardHeader>
-                      <CardContent>
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                          <div className="flex items-center gap-2">
-                            <DollarSign className="w-4 h-4 text-muted-foreground" />
-                            <div>
-                              <p className="text-xs text-muted-foreground">Total Pool</p>
-                              <p className="font-semibold">{formatAmount(totalStake)} USDC</p>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <Users className="w-4 h-4 text-muted-foreground" />
-                            <div>
-                              <p className="text-xs text-muted-foreground">Predictions</p>
-                              <p className="font-semibold">{predictions.length}</p>
-                            </div>
-                          </div>
-                          <div className="col-span-2">
-                            <p className="text-xs text-muted-foreground">Deadline</p>
-                            <p className="text-sm">{formatTimestamp(proposal.p_votingDeadline)}</p>
-                          </div>
-                        </div>
-                      </CardContent>
-                    </Card>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Right Column - Prediction Interface */}
-            <div className="lg:col-span-1">
-              <Card className="sticky top-4">
-                {selectedProposal ? (
-                  <>
-                    <CardHeader>
-                      <div className="flex items-center justify-between">
-                        <CardTitle className="text-lg">Make Prediction</CardTitle>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setSelectedProposal(null)}
-                        >
-                          <X className="w-4 h-4" />
-                        </Button>
-                      </div>
-                      <CardDescription className="line-clamp-2">
-                        {selectedProposal.p_title}
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className="space-y-4">
-                      {/* Market Info */}
-                      {marketInfo && (
-                        <div className="space-y-2 p-3 bg-muted rounded-lg">
-                          <div className="flex justify-between text-sm">
-                            <span className="text-muted-foreground">Total Pool:</span>
-                            <span className="font-semibold">{formatAmount(marketInfo[0])} USDC</span>
-                          </div>
-                          <div className="flex justify-between text-sm">
-                            <span className="text-muted-foreground">Accumulated Fees:</span>
-                            <span className="font-semibold">{formatAmount(marketInfo[1])} USDC</span>
-                          </div>
-                          <div className="flex justify-between text-sm">
-                            <span className="text-muted-foreground">Revealed:</span>
-                            <span className="font-semibold">{marketInfo[2] ? 'Yes' : 'No'}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* User's Position */}
-                      {userPredictionInfo && userPredictionInfo[0] > 0n && (
-                        <Alert>
-                          <Trophy className="w-4 h-4" />
-                          <AlertDescription>
-                            <div className="space-y-1">
-                              <p className="font-semibold">Your Position</p>
-                              <p className="text-sm">Stake: {formatAmount(userPredictionInfo[0])} USDC</p>
-                              <p className="text-sm">Can Claim: {userPredictionInfo[1] ? 'Yes' : 'No'}</p>
-                            </div>
-                          </AlertDescription>
-                        </Alert>
-                      )}
-
-                      {/* Balance Display */}
-                      <div className="text-sm text-muted-foreground">
-                        Your USDC Balance: {formatAmount(usdcBalance || 0)} USDC
-                      </div>
-
-                      {/* Prediction Form */}
-                      {!isDeadlinePassed(selectedProposal.p_votingDeadline) && (
-                        <div className="space-y-3">
-                          <div>
-                            <label className="text-sm font-medium mb-1 block">
-                              Prediction Choice (0-255)
-                            </label>
-                            <Input
-                              type="number"
-                              min="0"
-                              max="255"
-                              placeholder="Enter your prediction"
-                              value={predictionChoice}
-                              onChange={(e) => setPredictionChoice(e.target.value)}
-                            />
-                          </div>
-                          <div>
-                            <label className="text-sm font-medium mb-1 block">
-                              Stake Amount (USDC)
-                            </label>
-                            <Input
-                              type="number"
-                              min="0"
-                              step="0.000001"
-                              placeholder="Amount to stake"
-                              value={stakeAmount}
-                              onChange={(e) => setStakeAmount(e.target.value)}
-                            />
-                          </div>
-
-                          {needsApproval() ? (
-                            <Button
-                              className="w-full"
-                              onClick={handleApprove}
-                              disabled={!stakeAmount || isTxPending || isConfirming}
-                            >
-                              {isTxPending || isConfirming ? (
-                                <>
-                                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                                  Approving...
-                                </>
-                              ) : (
-                                'Approve USDC'
-                              )}
-                            </Button>
-                          ) : (
-                            <Button
-                              className="w-full"
-                              onClick={handleMakePrediction}
-                              disabled={!predictionChoice || !stakeAmount || !fheInstance || isTxPending || isConfirming}
-                            >
-                              {isTxPending || isConfirming ? (
-                                <>
-                                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                                  Processing...
-                                </>
-                              ) : (
-                                'Make Prediction'
-                              )}
-                            </Button>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Action Buttons */}
-                      {userPredictionInfo && userPredictionInfo[0] > 0n && (
-                        <div className="space-y-2 pt-2 border-t">
-                          {!isDeadlinePassed(selectedProposal.p_votingDeadline) && (
-                            <Button
-                              variant="outline"
-                              className="w-full"
-                              onClick={handleCancelPrediction}
-                              disabled={isTxPending || isConfirming}
-                            >
-                              Cancel Prediction (1% fee)
-                            </Button>
-                          )}
-                          {userPredictionInfo[1] && (
-                            <Button
-                              variant="default"
-                              className="w-full"
-                              onClick={handleClaimWinnings}
-                              disabled={isTxPending || isConfirming}
-                            >
-                              <Trophy className="w-4 h-4 mr-2" />
-                              Claim Winnings
-                            </Button>
-                          )}
-                        </div>
-                      )}
-
-                      {txSuccess && (
-                        <Alert>
-                          <AlertDescription className="text-green-600">
-                            Transaction successful!
-                          </AlertDescription>
-                        </Alert>
-                      )}
-                    </CardContent>
-                  </>
+                  </div>
                 ) : (
-                  <CardContent className="py-12 text-center">
-                    <TrendingUp className="w-12 h-12 text-muted-foreground mx-auto mb-4" />
-                    <p className="text-muted-foreground">
-                      Select a proposal to make predictions
-                    </p>
-                  </CardContent>
+                  <div className="overflow-x-auto -mx-6 px-6">
+                    <div className="inline-block min-w-full align-middle">
+                      <table className="min-w-full divide-y divide-[#E8DCC4]/30">
+                        <thead className="bg-[#E8DCC4]/10">
+                          <tr>
+                            <th className="px-4 lg:px-6 py-3 text-left text-xs font-medium text-black uppercase tracking-wider">
+                              Proposal
+                            </th>
+                            <th className="px-4 lg:px-6 py-3 text-left text-xs font-medium text-black uppercase tracking-wider">
+                              Status
+                            </th>
+                            <th className="px-4 lg:px-6 py-3 text-left text-xs font-medium text-black uppercase tracking-wider">
+                              Choices
+                            </th>
+                            <th className="px-4 lg:px-6 py-3 text-left text-xs font-medium text-black uppercase tracking-wider">
+                              Token
+                            </th>
+                            <th className="px-4 lg:px-6 py-3 text-right text-xs font-medium text-black uppercase tracking-wider">
+                              Actions
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="bg-white divide-y divide-[#E8DCC4]/30">
+                          {formattedProposals.map((proposal) => (
+                            <PredictionProposalRow key={proposal.id} proposal={proposal} />
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
                 )}
-              </Card>
-            </div>
-          </div>
+              </CardContent>
+            </Card>
+          </>
         )}
       </div>
     </SepoliaNetworkGuard>

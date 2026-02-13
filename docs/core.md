@@ -78,9 +78,9 @@ For detailed contract architecture, FHE usage, and resolution process, see [Cont
   These are the addresses of the contracts deployed on the Sepolia testnet using the `deploy/deploy.ts` script. The script deploys and verifies each contract on Etherscan.
 
   - **MockENS**: 0xB94ccA29A9eCCb65AC9548DAb2d1ab768F3b494D
-  - **SpaceRegistry**: 0xB1480EF7694d9e57b871fdD1a779eb5f278C8308
+  - **SpaceRegistry**: 0x96eEFbc1452F9324a7422399c5149b8a7f011fb1
   - **ProposalAutomation**: 0xA3ea6b9255b606Eda856eb699DD62efc72D39167
-  - **PrivateProposalFactory**: 0x6f27646A29501Ee4aF0e4b6ABC2B28c71F723A1A
+  - **PrivateProposalFactory**: 0x2AA5bd99fBa98c765060D7A4A2E4896860B72c37
   - **MockGovernanceToken**: 0x24b8aE269ad0284762AfcAC32b5c1EF42875fa7D
   - **MockUSDC**: 0xb2A0eeC6637326E2195096c9F8D03F8fA133c740
 

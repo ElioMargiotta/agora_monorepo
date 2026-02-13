@@ -25,7 +25,9 @@ export async function uploadAndCreateProposal(spaceId, title, ipfsHash, choices,
       eligibilityToken = '0x0000000000000000000000000000000000000000',
       eligibilityThreshold = '0',
       passingThreshold = '50',
-      includeAbstain = true
+      includeAbstain = true,
+      predictionMarketEnabled = false,
+      predictionToken = '0x0000000000000000000000000000000000000000'
     } = options;
 
     // Calculate timestamps from dates
@@ -42,6 +44,8 @@ export async function uploadAndCreateProposal(spaceId, title, ipfsHash, choices,
       pType: proposalType,
       eligibilityType,
       includeAbstain,
+      predictionMarketEnabled,
+      predictionToken,
       title,
       bodyURI: ipfsHash,
       choices
