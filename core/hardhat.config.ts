@@ -11,6 +11,7 @@ import { vars } from "hardhat/config";
 import "solidity-coverage";
 
 import "./tasks/proposal";
+import "./tasks/vault-demo";
 
 // Run 'npx hardhat vars setup' to see the list of variables that need to be set
 
