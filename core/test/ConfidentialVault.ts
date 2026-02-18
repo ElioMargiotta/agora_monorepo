@@ -4,7 +4,7 @@ import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import { FhevmType } from "@fhevm/hardhat-plugin";
 
 // TypeChain types — names match the contract artifacts
-import { MockUSDT, CUSDTWrapper, ConfidentialVault } from "../types";
+import { MockUSDT, CUSDTWrapper, ConfidentialVault, MockYieldStrategy } from "../types";
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -91,8 +91,8 @@ describe("ConfidentialVault", function () {
       expect(await vault.asset()).to.equal(cUsdt.target);
     });
 
-    it("A2: vault exchangeRate() is 1e18 (1:1 MVP)", async function () {
-      expect(await vault.exchangeRate()).to.equal(10n ** 18n);
+    it("A2: vault exchangeRate() is RATE_SCALE (1:1)", async function () {
+      expect(await vault.exchangeRate()).to.equal(1_000_000n);
     });
 
     it("A3: share token metadata is correct", async function () {
@@ -916,6 +916,480 @@ describe("ConfidentialVault", function () {
             stranger.address,
           ),
       ).to.be.reverted;
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  //  G. MOCK YIELD STRATEGY (5% daily, dynamic exchange rate)
+  // ═════════════════════════════════════════════════════════════════════════════
+
+  describe("G – Mock Yield Strategy (5% daily)", function () {
+    let strategy: MockYieldStrategy;
+
+    const YIELD_BPS = 10_500n; // 1.05× (5% daily yield)
+
+    /** Deploy the strategy before each test in this group */
+    beforeEach(async function () {
+      const StrategyFactory = await ethers.getContractFactory("MockYieldStrategy");
+      strategy = (await StrategyFactory.deploy(
+        usdt.target,
+        YIELD_BPS,
+      )) as unknown as MockYieldStrategy;
+      await strategy.waitForDeployment();
+    });
+
+    /** Helper: deposit cUSDT into vault for signer */
+    async function depositFor(
+      signer: HardhatEthersSigner,
+      amount: bigint,
+    ): Promise<void> {
+      const enc = await encryptUint64(
+        vault.target.toString(),
+        signer.address,
+        amount,
+      );
+      await vault
+        .connect(signer)
+        ["confidentialDeposit(bytes32,bytes,address)"](
+          enc.handles[0],
+          enc.inputProof,
+          signer.address,
+        );
+    }
+
+    // ─── G1: Strategy basics ──────────────────────────────────────────────
+
+    it("G1: executeYield returns exactly 1.05× USDT (5% daily)", async function () {
+      const amount = USDT(100);
+      await usdt.mint(deployer.address, amount);
+      await usdt.connect(deployer).approve(strategy.target, amount);
+
+      await strategy.connect(deployer).executeYield(amount);
+
+      // 100 × 1.05 = 105 USDT
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(105));
+      expect(await usdt.balanceOf(strategy.target)).to.equal(0n);
+    });
+
+    it("G2: YieldExecuted event emits correct principal, profit, total", async function () {
+      const amount = USDT(200);
+      await usdt.mint(deployer.address, amount);
+      await usdt.connect(deployer).approve(strategy.target, amount);
+
+      // 200 × 1.05 = 210; profit = 10
+      await expect(strategy.connect(deployer).executeYield(amount))
+        .to.emit(strategy, "YieldExecuted")
+        .withArgs(deployer.address, USDT(200), USDT(10), USDT(210));
+    });
+
+    it("G3: executeYield reverts on zero amount", async function () {
+      await expect(
+        strategy.connect(deployer).executeYield(0n),
+      ).to.be.revertedWith("amount=0");
+    });
+
+    // ─── G4: Exchange rate and keeper ─────────────────────────────────────
+
+    it("G4: updateExchangeRate changes rate and emits event", async function () {
+      // Initial rate = RATE_SCALE (1:1)
+      expect(await vault.exchangeRate()).to.equal(1_000_000n);
+      expect(await vault.keeper()).to.equal(deployer.address);
+
+      await expect(vault.connect(deployer).updateExchangeRate(1_050_000n))
+        .to.emit(vault, "ExchangeRateUpdated")
+        .withArgs(1_000_000n, 1_050_000n);
+
+      expect(await vault.exchangeRate()).to.equal(1_050_000n);
+    });
+
+    it("G5: only keeper can update exchange rate", async function () {
+      await expect(
+        vault.connect(alice).updateExchangeRate(1_050_000n),
+      ).to.be.revertedWithCustomError(vault, "ConfidentialVaultUnauthorizedKeeper");
+    });
+
+    // ─── G6: Full workflow — deposit → REAL unwrap → strategy → re-wrap → redeem MORE ───
+
+    it("G6: Full flow — deposit 100 → unwrap → yield 5% → wrap 105 → redeem 105 cUSDT", async function () {
+      // ── Step 0: Verify initial state ──
+      const initialCusdtH = await cUsdt.confidentialBalanceOf(alice.address);
+      const initialCusdt = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        initialCusdtH,
+        cUsdt.target.toString(),
+        alice,
+      );
+      expect(initialCusdt).to.equal(USDT(1_000));
+
+      // ── Step 1: Alice deposits 100 cUSDT → 100 shares (rate = 1:1) ──
+      const depositAmt = USDT(100);
+      await depositFor(alice, depositAmt);
+
+      const sharesH = await vault.confidentialShareBalanceOf(alice.address);
+      const shares = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        sharesH,
+        vault.target.toString(),
+        alice,
+      );
+      expect(shares).to.equal(USDT(100));
+      // Alice cUSDT: 1000 - 100 = 900
+      const cusdtAfterH = await cUsdt.confidentialBalanceOf(alice.address);
+      const cusdtAfter = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        cusdtAfterH,
+        cUsdt.target.toString(),
+        alice,
+      );
+      expect(cusdtAfter).to.equal(USDT(900));
+
+      // ── Step 2: Keeper authorises itself as operator on cUSDT for the vault ──
+      await vault.connect(deployer).authorizeKeeperOnAsset();
+      expect(await cUsdt.isOperator(vault.target, deployer.address)).to.be.true;
+
+      // ── Step 3: Keeper ACTUALLY unwraps vault's 100 cUSDT → 100 USDT ──
+      // Encrypt the amount the keeper wants to unwrap from the vault
+      const unwrapVaultEnc = await encryptUint64(
+        cUsdt.target.toString(),
+        deployer.address,
+        USDT(100),
+      );
+
+      // unwrap(from=vault, to=deployer, amount) — keeper is operator on cUSDT for vault
+      const unwrapVaultTx = await cUsdt
+        .connect(deployer)
+        ["unwrap(address,address,bytes32,bytes)"](
+          vault.target,      // from: vault's cUSDT balance
+          deployer.address,  // to: keeper gets the USDT
+          unwrapVaultEnc.handles[0],
+          unwrapVaultEnc.inputProof,
+        );
+      const unwrapVaultReceipt = await unwrapVaultTx.wait();
+
+      // Get burntAmount handle from UnwrapRequested event
+      const unwrapVaultEvent = unwrapVaultReceipt!.logs.find((log: any) => {
+        try { return cUsdt.interface.parseLog(log)?.name === "UnwrapRequested"; }
+        catch { return false; }
+      });
+      expect(unwrapVaultEvent).to.not.be.undefined;
+      const parsedVaultUnwrap = cUsdt.interface.parseLog(unwrapVaultEvent!);
+      const vaultBurntHandle = parsedVaultUnwrap!.args[1] as `0x${string}`;
+
+      // Public decrypt → get cleartext + proof
+      const vaultDecrypt = await fhevm.publicDecrypt([vaultBurntHandle]);
+      const cleartextVaultBurnt = Number(vaultDecrypt.clearValues[vaultBurntHandle]);
+      expect(cleartextVaultBurnt).to.equal(Number(USDT(100)));
+
+      // Finalize unwrap → 100 USDT sent to keeper (deployer)
+      await cUsdt.finalizeUnwrap(
+        vaultBurntHandle,
+        cleartextVaultBurnt,
+        vaultDecrypt.decryptionProof,
+      );
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(100));
+
+      // ── Step 4: Keeper runs yield strategy → 100 × 1.05 = 105 USDT ──
+      await usdt.connect(deployer).approve(strategy.target, USDT(100));
+      await strategy.connect(deployer).executeYield(USDT(100));
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(105));
+
+      // ── Step 5: Keeper wraps 105 USDT → 105 cUSDT back to vault ──
+      await usdt.connect(deployer).approve(cUsdt.target, USDT(105));
+      await cUsdt.connect(deployer).wrap(vault.target, USDT(105));
+      expect(await usdt.balanceOf(deployer.address)).to.equal(0n);
+
+      // ── Step 6: Keeper updates exchange rate to 1.05 ──
+      await vault.connect(deployer).updateExchangeRate(1_050_000n);
+
+      // ── Step 7: Alice redeems 100 shares × 1.05 rate = 105 cUSDT ──
+      const redeemEnc = await encryptUint64(
+        vault.target.toString(),
+        alice.address,
+        USDT(100),
+      );
+      await vault
+        .connect(alice)
+        ["confidentialRedeem(bytes32,bytes,address,address)"](
+          redeemEnc.handles[0],
+          redeemEnc.inputProof,
+          alice.address,
+          alice.address,
+        );
+
+      // ── Step 8: Verify balances ──
+      // Alice shares = 0
+      const finalSharesH = await vault.confidentialShareBalanceOf(alice.address);
+      const finalShares = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        finalSharesH,
+        vault.target.toString(),
+        alice,
+      );
+      expect(finalShares).to.equal(0n);
+
+      // Alice cUSDT = 900 + 105 = 1005
+      const finalCusdtH = await cUsdt.confidentialBalanceOf(alice.address);
+      const finalCusdt = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        finalCusdtH,
+        cUsdt.target.toString(),
+        alice,
+      );
+      expect(finalCusdt).to.equal(USDT(1_005));
+    });
+
+    // ─── G7: Full flow with BOTH unwraps (vault + Alice at the end) ──────
+
+    it("G7: End-to-end — deposit → unwrap vault → yield → wrap → redeem → unwrap Alice → 105 USDT", async function () {
+      // Alice starts with 0 USDT (all wrapped into cUSDT in beforeEach)
+      expect(await usdt.balanceOf(alice.address)).to.equal(0n);
+
+      // ── Step 1: Alice deposits 100 cUSDT → 100 shares ──
+      await depositFor(alice, USDT(100));
+
+      // ── Step 2: Keeper authorizes + unwraps vault's 100 cUSDT ──
+      await vault.connect(deployer).authorizeKeeperOnAsset();
+
+      const unwrapEnc1 = await encryptUint64(
+        cUsdt.target.toString(),
+        deployer.address,
+        USDT(100),
+      );
+      const unwrapTx1 = await cUsdt
+        .connect(deployer)
+        ["unwrap(address,address,bytes32,bytes)"](
+          vault.target, deployer.address,
+          unwrapEnc1.handles[0], unwrapEnc1.inputProof,
+        );
+      const receipt1 = await unwrapTx1.wait();
+      const evt1 = receipt1!.logs.find((l: any) => {
+        try { return cUsdt.interface.parseLog(l)?.name === "UnwrapRequested"; }
+        catch { return false; }
+      });
+      const handle1 = cUsdt.interface.parseLog(evt1!)!.args[1] as `0x${string}`;
+      const dec1 = await fhevm.publicDecrypt([handle1]);
+      await cUsdt.finalizeUnwrap(handle1, Number(dec1.clearValues[handle1]), dec1.decryptionProof);
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(100));
+
+      // ── Step 3: Yield strategy → 100 × 1.05 = 105 USDT ──
+      await usdt.connect(deployer).approve(strategy.target, USDT(100));
+      await strategy.connect(deployer).executeYield(USDT(100));
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(105));
+
+      // ── Step 4: Wrap 105 USDT → cUSDT to vault ──
+      await usdt.connect(deployer).approve(cUsdt.target, USDT(105));
+      await cUsdt.connect(deployer).wrap(vault.target, USDT(105));
+
+      // ── Step 5: Update rate to 1.05 ──
+      await vault.connect(deployer).updateExchangeRate(1_050_000n);
+
+      // ── Step 6: Alice redeems 100 shares → 105 cUSDT ──
+      const redeemEnc = await encryptUint64(
+        vault.target.toString(),
+        alice.address,
+        USDT(100),
+      );
+      await vault
+        .connect(alice)
+        ["confidentialRedeem(bytes32,bytes,address,address)"](
+          redeemEnc.handles[0],
+          redeemEnc.inputProof,
+          alice.address,
+          alice.address,
+        );
+
+      // Verify 105 cUSDT received (900 + 105 = 1005)
+      const cusdtH = await cUsdt.confidentialBalanceOf(alice.address);
+      const cusdt = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        cusdtH,
+        cUsdt.target.toString(),
+        alice,
+      );
+      expect(cusdt).to.equal(USDT(1_005));
+
+      // ── Step 7: Alice unwraps 105 cUSDT → 105 USDT ──
+      const unwrapAliceEnc = await encryptUint64(
+        cUsdt.target.toString(),
+        alice.address,
+        USDT(105),
+      );
+      const unwrapAliceTx = await cUsdt
+        .connect(alice)
+        ["unwrap(address,address,bytes32,bytes)"](
+          alice.address, alice.address,
+          unwrapAliceEnc.handles[0], unwrapAliceEnc.inputProof,
+        );
+      const aliceReceipt = await unwrapAliceTx.wait();
+      const aliceEvt = aliceReceipt!.logs.find((l: any) => {
+        try { return cUsdt.interface.parseLog(l)?.name === "UnwrapRequested"; }
+        catch { return false; }
+      });
+      const aliceHandle = cUsdt.interface.parseLog(aliceEvt!)!.args[1] as `0x${string}`;
+      const aliceDec = await fhevm.publicDecrypt([aliceHandle]);
+      const aliceCleartext = Number(aliceDec.clearValues[aliceHandle]);
+      expect(aliceCleartext).to.equal(Number(USDT(105)));
+
+      await cUsdt.finalizeUnwrap(aliceHandle, aliceCleartext, aliceDec.decryptionProof);
+
+      // ── Step 8: Final verification ──
+      // Alice: 105 USDT (started with 100 in the vault, got 5% yield!)
+      expect(await usdt.balanceOf(alice.address)).to.equal(USDT(105));
+
+      // Alice shares = 0
+      const finalSharesH = await vault.confidentialShareBalanceOf(alice.address);
+      const finalShares = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        finalSharesH,
+        vault.target.toString(),
+        alice,
+      );
+      expect(finalShares).to.equal(0n);
+
+      // Vault cUSDT = 0 (all withdrawn)
+      // Strategy = 0 USDT, Keeper = 0 USDT
+      expect(await usdt.balanceOf(strategy.target)).to.equal(0n);
+      expect(await usdt.balanceOf(deployer.address)).to.equal(0n);
+    });
+
+    // ─── G8: Multi-user with real unwrap flow ─────────────────────────────
+
+    it("G8: Alice + Bob → real unwrap → 5% yield → both redeem more → balances reconcile", async function () {
+      // ── Deposits ──
+      await depositFor(alice, USDT(300)); // Alice: 300 shares
+      await depositFor(bob, USDT(200));   // Bob:   200 shares
+
+      // Verify shares
+      const aliceSharesH = await vault.confidentialShareBalanceOf(alice.address);
+      const aliceShares = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        aliceSharesH,
+        vault.target.toString(),
+        alice,
+      );
+      expect(aliceShares).to.equal(USDT(300));
+
+      const bobSharesH = await vault.confidentialShareBalanceOf(bob.address);
+      const bobShares = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        bobSharesH,
+        vault.target.toString(),
+        bob,
+      );
+      expect(bobShares).to.equal(USDT(200));
+
+      // ── Keeper unwraps vault's 500 cUSDT → 500 USDT ──
+      await vault.connect(deployer).authorizeKeeperOnAsset();
+
+      const unwrapEnc = await encryptUint64(
+        cUsdt.target.toString(),
+        deployer.address,
+        USDT(500),
+      );
+      const unwrapTx = await cUsdt
+        .connect(deployer)
+        ["unwrap(address,address,bytes32,bytes)"](
+          vault.target, deployer.address,
+          unwrapEnc.handles[0], unwrapEnc.inputProof,
+        );
+      const receipt = await unwrapTx.wait();
+      const evt = receipt!.logs.find((l: any) => {
+        try { return cUsdt.interface.parseLog(l)?.name === "UnwrapRequested"; }
+        catch { return false; }
+      });
+      const handle = cUsdt.interface.parseLog(evt!)!.args[1] as `0x${string}`;
+      const dec = await fhevm.publicDecrypt([handle]);
+      await cUsdt.finalizeUnwrap(handle, Number(dec.clearValues[handle]), dec.decryptionProof);
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(500));
+
+      // ── Strategy: 500 × 1.05 = 525 USDT ──
+      await usdt.connect(deployer).approve(strategy.target, USDT(500));
+      await strategy.connect(deployer).executeYield(USDT(500));
+      expect(await usdt.balanceOf(deployer.address)).to.equal(USDT(525));
+
+      // ── Wrap 525 back to vault ──
+      await usdt.connect(deployer).approve(cUsdt.target, USDT(525));
+      await cUsdt.connect(deployer).wrap(vault.target, USDT(525));
+
+      // ── Update rate to 1.05 ──
+      await vault.connect(deployer).updateExchangeRate(1_050_000n);
+
+      // ── Alice redeems 300 shares → 315 cUSDT ──
+      const aliceRedeemEnc = await encryptUint64(
+        vault.target.toString(),
+        alice.address,
+        USDT(300),
+      );
+      await vault
+        .connect(alice)
+        ["confidentialRedeem(bytes32,bytes,address,address)"](
+          aliceRedeemEnc.handles[0],
+          aliceRedeemEnc.inputProof,
+          alice.address,
+          alice.address,
+        );
+
+      // ── Bob redeems 200 shares → 210 cUSDT ──
+      const bobRedeemEnc = await encryptUint64(
+        vault.target.toString(),
+        bob.address,
+        USDT(200),
+      );
+      await vault
+        .connect(bob)
+        ["confidentialRedeem(bytes32,bytes,address,address)"](
+          bobRedeemEnc.handles[0],
+          bobRedeemEnc.inputProof,
+          bob.address,
+          bob.address,
+        );
+
+      // ── Final balance checks ──
+
+      // Alice cUSDT: 700 (after deposit) + 315 (redeemed) = 1015
+      const aliceFinalH = await cUsdt.confidentialBalanceOf(alice.address);
+      const aliceFinal = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        aliceFinalH,
+        cUsdt.target.toString(),
+        alice,
+      );
+      expect(aliceFinal).to.equal(USDT(1_015));
+
+      // Bob cUSDT: 300 (after deposit) + 210 (redeemed) = 510
+      const bobFinalH = await cUsdt.confidentialBalanceOf(bob.address);
+      const bobFinal = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        bobFinalH,
+        cUsdt.target.toString(),
+        bob,
+      );
+      expect(bobFinal).to.equal(USDT(510));
+
+      // Both have 0 shares
+      const aliceShareFinalH = await vault.confidentialShareBalanceOf(alice.address);
+      const aliceShareFinal = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        aliceShareFinalH,
+        vault.target.toString(),
+        alice,
+      );
+      expect(aliceShareFinal).to.equal(0n);
+
+      const bobShareFinalH = await vault.confidentialShareBalanceOf(bob.address);
+      const bobShareFinal = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        bobShareFinalH,
+        vault.target.toString(),
+        bob,
+      );
+      expect(bobShareFinal).to.equal(0n);
+
+      // Strategy + deployer hold 0 USDT
+      expect(await usdt.balanceOf(strategy.target)).to.equal(0n);
+      expect(await usdt.balanceOf(deployer.address)).to.equal(0n);
+
+      // Total yield: 15 (Alice) + 10 (Bob) = 25 = 5% of 500 ✓
     });
   });
 });

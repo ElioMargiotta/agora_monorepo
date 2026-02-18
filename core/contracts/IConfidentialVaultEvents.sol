@@ -32,4 +32,9 @@ interface IConfidentialVaultEvents {
         euint64 assets,
         euint64 shares
     );
+
+    /// @notice Emitted when the keeper updates the exchange rate.
+    /// @param oldRate The previous exchange rate (scaled by RATE_SCALE).
+    /// @param newRate The new exchange rate (scaled by RATE_SCALE).
+    event ExchangeRateUpdated(uint256 oldRate, uint256 newRate);
 }

@@ -47,6 +47,9 @@ interface IConfidentialVault is IConfidentialVaultEvents {
     /// @dev The caller is not the expected asset token contract.
     error ConfidentialVaultUnauthorizedAsset(address caller);
 
+    /// @dev The caller is not the authorized keeper.
+    error ConfidentialVaultUnauthorizedKeeper(address caller);
+
     // ═══════════════════════════════════════════════════════════════════
     //                          ASSET INFO
     // ═══════════════════════════════════════════════════════════════════
@@ -76,12 +79,25 @@ interface IConfidentialVault is IConfidentialVaultEvents {
     //                     CONVERSION (public rate)
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Current exchange rate: assets per share, scaled by 1e18.
-    /// @dev MVP returns 1e18 (1:1). When the vault earns yield a keeper updates this.
-    ///      This is intentionally PUBLIC so it can be used in FHE multiplication
-    ///      (`FHE.mul(shares, FHE.asEuint64(rate))`) without dividing encrypted values.
-    /// @return The exchange rate scaled by 1e18.
+    /// @notice Current exchange rate: assets per share, scaled by RATE_SCALE (1e6).
+    /// @dev When the vault earns yield the keeper calls `updateExchangeRate`.
+    ///      Deposit: shares = assets × RATE_SCALE / rate
+    ///      Redeem:  assets = shares × rate / RATE_SCALE
+    ///      Initial value: 1_000_000 (1:1).
+    /// @return The exchange rate scaled by 1e6.
     function exchangeRate() external view returns (uint256);
+
+    /// @notice The authorized keeper that can update the exchange rate.
+    function keeper() external view returns (address);
+
+    /// @notice Update the exchange rate after yield accrual (keeper only).
+    /// @param newRate The new exchange rate scaled by RATE_SCALE.
+    function updateExchangeRate(uint256 newRate) external;
+
+    /// @notice Grant the keeper operator rights on the underlying cAsset token (keeper only).
+    /// @dev This lets the keeper call `cAsset.unwrap(vault, keeper, amount)` to extract
+    ///      vault holdings for yield strategy execution.
+    function authorizeKeeperOnAsset() external;
 
     // ═══════════════════════════════════════════════════════════════════
     //                           DEPOSIT

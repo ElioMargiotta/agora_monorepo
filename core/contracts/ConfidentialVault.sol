@@ -21,7 +21,9 @@ import {IConfidentialVaultEvents} from "./IConfidentialVaultEvents.sol";
 /// Architecture:
 ///   • Underlying asset: a confidential ERC-7984 token (e.g. cUSDT via {CUSDTWrapper}).
 ///   • Share token: THIS contract (ERC-7984 balances represent shares).
-///   • Exchange rate: 1:1 for MVP (1 cAsset deposited = 1 share minted).
+///   • Exchange rate: dynamic, updated by keeper after yield. Initial 1:1 (RATE_SCALE).
+///     Conversions: deposit shares = assets × RATE_SCALE / rate
+///                  redeem  assets = shares × rate / RATE_SCALE
 ///   • Operator model: inherited from ERC-7984 — time-bounded, no amount cap.
 ///   • TransferAndCall: implements {IERC7984Receiver} so users can deposit via
 ///     `asset.confidentialTransferAndCall(vault, amount, proof, abi.encode(receiver))`.
@@ -47,8 +49,15 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
     /// @dev The confidential asset token (e.g. cUSDT wrapper).
     IERC7984 private immutable _asset;
 
-    /// @dev Current exchange rate scaled by 1e18. MVP: 1e18 (1:1).
+    /// @dev Exchange rate: assets-per-share scaled by RATE_SCALE (6 decimals).
+    ///      E.g. 1_050_000 means 1 share = 1.05 cAssets.
     uint256 private _exchangeRate;
+
+    /// @dev Keeper address — authorized to update the exchange rate.
+    address private _keeper;
+
+    /// @notice Scaling factor for the exchange rate (1e6 = 1:1).
+    uint256 public constant RATE_SCALE = 1_000_000;
 
     // ═══════════════════════════════════════════════════════════════════
     //                         CONSTRUCTOR
@@ -66,7 +75,8 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         string memory contractURI_
     ) ERC7984(name_, symbol_, contractURI_) {
         _asset = asset_;
-        _exchangeRate = 1e18;
+        _exchangeRate = RATE_SCALE; // 1_000_000 = 1:1
+        _keeper = msg.sender;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -93,6 +103,27 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         return confidentialBalanceOf(account);
     }
 
+    /// @inheritdoc IConfidentialVault
+    function keeper() external view override returns (address) {
+        return _keeper;
+    }
+
+    /// @inheritdoc IConfidentialVault
+    function updateExchangeRate(uint256 newRate) external override {
+        require(msg.sender == _keeper, ConfidentialVaultUnauthorizedKeeper(msg.sender));
+        require(newRate >= RATE_SCALE, "rate < 1:1");
+        uint256 oldRate = _exchangeRate;
+        _exchangeRate = newRate;
+        emit ExchangeRateUpdated(oldRate, newRate);
+    }
+
+    /// @inheritdoc IConfidentialVault
+    function authorizeKeeperOnAsset() external override {
+        require(msg.sender == _keeper, ConfidentialVaultUnauthorizedKeeper(msg.sender));
+        // Grant keeper operator on the cAsset token so it can call unwrap(vault, keeper, amount)
+        _asset.setOperator(_keeper, type(uint48).max);
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     //                           DEPOSIT
     // ═══════════════════════════════════════════════════════════════════
@@ -114,8 +145,10 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         // Pull cAssets from caller (caller must have set vault as operator on asset token)
         euint64 transferred = _asset.confidentialTransferFrom(msg.sender, address(this), assets);
 
-        // Mint shares 1:1
-        shares = _mint(receiver, transferred);
+        // Convert assets → shares: shares = assets × RATE_SCALE / rate
+        euint64 shareCount = FHE.div(FHE.mul(transferred, uint64(RATE_SCALE)), uint64(_exchangeRate));
+        FHE.allowThis(shareCount);
+        shares = _mint(receiver, shareCount);
 
         // Grant ACL to relevant parties
         FHE.allow(shares, msg.sender);
@@ -141,8 +174,10 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         // Pull cAssets from caller
         euint64 transferred = _asset.confidentialTransferFrom(msg.sender, address(this), assets);
 
-        // Mint shares 1:1
-        shares = _mint(receiver, transferred);
+        // Convert assets → shares: shares = assets × RATE_SCALE / rate
+        euint64 shareCount = FHE.div(FHE.mul(transferred, uint64(RATE_SCALE)), uint64(_exchangeRate));
+        FHE.allowThis(shareCount);
+        shares = _mint(receiver, shareCount);
 
         // Grant ACL to relevant parties
         FHE.allow(shares, msg.sender);
@@ -178,11 +213,15 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         // Burn shares from owner
         euint64 burntShares = _burn(owner, shares);
 
-        // Grant the asset token contract ACL so it can operate on the handle
-        FHE.allow(burntShares, address(_asset));
+        // Convert shares → assets: assets = shares × rate / RATE_SCALE
+        euint64 assetsToTransfer = FHE.div(FHE.mul(burntShares, uint64(_exchangeRate)), uint64(RATE_SCALE));
+        FHE.allowThis(assetsToTransfer);
 
-        // Transfer cAssets to receiver 1:1 (vault sends from its own cAsset balance)
-        assets = _asset.confidentialTransfer(receiver, burntShares);
+        // Grant the asset token contract ACL so it can operate on the handle
+        FHE.allow(assetsToTransfer, address(_asset));
+
+        // Transfer cAssets to receiver
+        assets = _asset.confidentialTransfer(receiver, assetsToTransfer);
 
         // Grant ACL to relevant parties
         FHE.allow(assets, msg.sender);
@@ -217,11 +256,15 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         // Burn shares from owner
         euint64 burntShares = _burn(owner, shares);
 
-        // Grant the asset token contract ACL so it can operate on the handle
-        FHE.allow(burntShares, address(_asset));
+        // Convert shares → assets: assets = shares × rate / RATE_SCALE
+        euint64 assetsToTransfer = FHE.div(FHE.mul(burntShares, uint64(_exchangeRate)), uint64(RATE_SCALE));
+        FHE.allowThis(assetsToTransfer);
 
-        // Transfer cAssets to receiver 1:1
-        assets = _asset.confidentialTransfer(receiver, burntShares);
+        // Grant the asset token contract ACL so it can operate on the handle
+        FHE.allow(assetsToTransfer, address(_asset));
+
+        // Transfer cAssets to receiver
+        assets = _asset.confidentialTransfer(receiver, assetsToTransfer);
 
         // Grant ACL to relevant parties
         FHE.allow(assets, msg.sender);
@@ -256,8 +299,10 @@ contract ConfidentialVault is ERC7984, ZamaEthereumConfig, IERC7984Receiver, ICo
         address receiver = data.length >= 20 ? abi.decode(data, (address)) : from;
         require(receiver != address(0), ConfidentialVaultInvalidReceiver(address(0)));
 
-        // Mint shares 1:1
-        euint64 shares = _mint(receiver, amount);
+        // Convert assets → shares using exchange rate
+        euint64 shareCount = FHE.div(FHE.mul(amount, uint64(RATE_SCALE)), uint64(_exchangeRate));
+        FHE.allowThis(shareCount);
+        euint64 shares = _mint(receiver, shareCount);
 
         // Grant ACL to relevant parties
         FHE.allow(shares, from);
